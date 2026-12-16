@@ -61,9 +61,9 @@ Follow-up questions work: prior (question, successful SQL) turns are replayed as
 
 ### Fitting the context window
 
-Ollama silently trims a prompt that doesn't fit its context window (`num_ctx`), which loses schema or history without an error. So the prompt is built against a budget: **Context window** minus room for the answer, for repair rounds, and for the conversation. Tables fill it in rank order; when they don't all fit, wide tables are trimmed to the columns most relevant to the question (plus join keys and dates), and only then are the lowest-ranked tables left out — never the ones a follow-up builds on. Join hints are only included when every table they mention is in the prompt.
+A prompt that doesn't fit Ollama's context window (`num_ctx`) is either trimmed silently (older Ollama: schema or history vanish without an error) or rejected (newer Ollama: "the prompt is longer than the context length"). So the prompt is built against a budget: **Context window** minus room for the answer, for repair rounds, and for the conversation. Tables fill it in rank order; when they don't all fit, wide tables are trimmed to the columns most relevant to the question (plus join keys and dates), and only then are the lowest-ranked tables left out — never the ones a follow-up builds on. Join hints are only included when every table they mention is in the prompt.
 
-The answer's footer says when tables were trimmed or left out (hover for detail), and warns if Ollama reports the window was still full. The **preview** tab shows the token estimate and what was cut for any question.
+The token count is an estimate, and Ollama's usable window can be smaller than the number requested, so if Ollama still rejects the prompt it is rebuilt for a smaller window and retried (twice at most). If it never fits, the error says what to change. The answer's footer says when tables were trimmed or left out (hover for detail), and warns when the window was full. The **preview** tab shows the token estimate and what was cut for any question.
 
 ## The data team workflow (context pack = Genie space)
 

@@ -147,3 +147,69 @@ test("summaryPrompt: a small complete result is sent whole, without stats", () =
   assert.doesNotMatch(text, /Computed over/);
   assert.doesNotMatch(text, /do not state totals/);
 });
+
+/* ------------------------------------------------------- context overflow */
+
+const OVERFLOW = new Error('Ollama error 400: {"error":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"}');
+
+function widePack(instructions = "") {
+  const tables = [];
+  for (let i = 0; i < 8; i++) {
+    const columns = [];
+    for (let j = 0; j < 60; j++) columns.push({ name: `attr_${i}_${j}`, type: "STRING", comment: `Business meaning of attribute ${j}, used across several reports` });
+    tables.push({ full_name: `c.s.t${i}`, description: "", synonyms: [], columns });
+  }
+  return { ...PACK, instructions, tables };
+}
+
+/** Rejects any conversation whose system prompt is longer than maxChars,
+ *  the way a real Ollama with a smaller usable window would. */
+function cappedModel(maxChars) {
+  const sizes = [];
+  const chatStream = async (cfg, messages, opts, onToken) => {
+    const system = messages[0].role === "system" ? messages[0].content : "";
+    sizes.push(system.length);
+    if (system.length > maxChars) throw OVERFLOW;
+    opts.onStats?.({ model: "fake", prompt_eval_count: 100, eval_count: 10, eval_duration: 1e9 });
+    return system ? SQL : "ok";
+  };
+  return { chatStream, sizes };
+}
+
+test("runTurn: a prompt Ollama rejects as too long is rebuilt smaller and retried", async () => {
+  const model = cappedModel(12_000);
+  const wh = fakeWarehouse([OK]);
+  const turn = await runTurn({ cfg: CFG, pack: widePack(), question: "total spend", deps: { ...model, ...wh } });
+  assert.equal(turn.kind, "sql");
+  assert.equal(turn.attempts[0].status, "succeeded");
+  assert.ok(model.sizes.length >= 2 && model.sizes[1] < model.sizes[0], `sizes: ${model.sizes}`);
+  assert.ok(turn.meta.budget.budgetScale < 1);
+  assert.equal(turn.meta.contextFull, true, "the footer should warn");
+});
+
+test("runTurn: gives a usable message when the prompt never fits", async () => {
+  const model = cappedModel(100);
+  const wh = fakeWarehouse([]);
+  await assert.rejects(
+    runTurn({ cfg: CFG, pack: widePack(), question: "total spend", deps: { ...model, ...wh } }),
+    (e) => e.code === "CONTEXT_OVERFLOW" && /Raise "Context window" in Settings/.test(e.message) && /longer than the context length/.test(e.message)
+  );
+  assert.equal(model.sizes.length, 3, "first try plus two smaller rebuilds");
+});
+
+test("runTurn: points at the instructions when they are what doesn't fit", async () => {
+  const model = cappedModel(100);
+  await assert.rejects(
+    runTurn({ cfg: CFG, pack: widePack("Always apply the fiscal calendar. ".repeat(400)), question: "x", deps: { ...model, ...fakeWarehouse([]) } }),
+    /workspace instructions alone are about [\d,]+ tokens/
+  );
+});
+
+test("runTurn: other Ollama errors are not retried", async () => {
+  const model = fakeModel([new Error("Ollama error 500: model runner crashed")]);
+  await assert.rejects(
+    runTurn({ cfg: CFG, pack: PACK, question: "x", deps: { ...model, ...fakeWarehouse([]) } }),
+    /runner crashed/
+  );
+  assert.equal(model.calls.length, 1);
+});
