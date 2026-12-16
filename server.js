@@ -8,6 +8,7 @@ const databricks = require("./lib/databricks");
 const ollama = require("./lib/ollama");
 const embeddings = require("./lib/embeddings");
 const agent = require("./lib/agent");
+const { CancelledError, isCancelled } = require("./lib/http");
 
 const PORT = process.env.PORT || 4177;
 const app = express();
@@ -69,7 +70,16 @@ app.post("/api/chat", async (req, res) => {
   res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
   res.setHeader("Cache-Control", "no-cache, no-transform");
   res.setHeader("X-Accel-Buffering", "no"); // don't let a proxy buffer the stream
-  const send = (obj) => res.write(JSON.stringify(obj) + "\n");
+  const send = (obj) => {
+    if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(obj) + "\n");
+  };
+
+  // If the browser goes away (tab closed, page reloaded), stop the model and
+  // cancel any running query instead of finishing a turn nobody will see.
+  const abort = new AbortController();
+  res.on("close", () => {
+    if (!res.writableEnded) abort.abort(new CancelledError("Client disconnected"));
+  });
 
   send({ type: "meta", conversationId: convId });
 
@@ -88,7 +98,7 @@ app.post("/api/chat", async (req, res) => {
       return res.end();
     }
 
-    const turn = await agent.runTurn({ cfg, pack, question: message.trim(), history, onEvent: send });
+    const turn = await agent.runTurn({ cfg, pack, question: message.trim(), history, onEvent: send, signal: abort.signal });
 
     // Remember successful turns so follow-ups ("now break that out by month") work
     const lastGoodSql = turn.attempts?.findLast?.((a) => a.status === "succeeded")?.sql;
@@ -100,9 +110,13 @@ app.post("/api/chat", async (req, res) => {
     logTurnMetrics(turn.stats);
     send({ type: "done", conversationId: convId, ...turn });
   } catch (e) {
-    send({ type: "error", conversationId: convId, error: e.message });
+    if (isCancelled(e) || abort.signal.aborted) {
+      console.log("[turn] cancelled — client disconnected");
+    } else {
+      send({ type: "error", conversationId: convId, error: e.message });
+    }
   } finally {
-    res.end();
+    if (!res.writableEnded) res.end();
   }
 });
 
@@ -166,10 +180,16 @@ app.post("/api/pack/reindex", async (_req, res) => {
 
 app.get("/api/settings", (_req, res) => res.json(config.publicView(config.load())));
 
+// Numeric settings and the smallest value that still makes sense.
+const NUMERIC_SETTINGS = {
+  maxTables: 1, maxExamples: 0, maxRetries: 0, rowLimit: 1,
+  numCtx: 2048, llmTimeoutSec: 10, queryTimeoutSec: 10
+};
+
 const SETTINGS_KEYS = [
   "databricksHost", "databricksToken", "warehouseId",
   "ollamaUrl", "ollamaModel", "embeddingModel", "retrievalMode",
-  "maxTables", "maxExamples", "maxRetries", "rowLimit"
+  ...Object.keys(NUMERIC_SETTINGS)
 ];
 
 const RETRIEVAL_MODES = ["hybrid", "lexical", "embedding"];
@@ -182,10 +202,10 @@ app.put("/api/settings", (req, res) => {
     if (body[key] !== undefined) patch[key] = body[key];
   }
   // Coerce the numeric settings and reject junk rather than persisting a string.
-  for (const key of ["maxTables", "maxExamples", "maxRetries", "rowLimit"]) {
+  for (const [key, min] of Object.entries(NUMERIC_SETTINGS)) {
     if (patch[key] !== undefined) {
       const n = Number(patch[key]);
-      if (!Number.isFinite(n) || n < 0) return res.status(400).json({ error: `${key} must be a non-negative number` });
+      if (!Number.isFinite(n) || n < min) return res.status(400).json({ error: `${key} must be a number ≥ ${min}` });
       patch[key] = Math.floor(n);
     }
   }

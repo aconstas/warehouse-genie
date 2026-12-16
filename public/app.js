@@ -245,8 +245,32 @@ function msgHtml(m) {
     ${m.summary ? `<p class="summary">${mdInline(m.summary)}</p>` : ""}
     ${thoughtsHtml(m.thinking)}
     ${statementCardHtml(m)}
-    ${m.meta ? `<div class="grounding">grounded on <b>${m.meta.tablesUsed.length} table${m.meta.tablesUsed.length === 1 ? "" : "s"}</b> · <b>${m.meta.examplesUsed} example${m.meta.examplesUsed === 1 ? "" : "s"}</b> retrieved</div>` : ""}
+    ${groundingHtml(m.meta)}
   </div>`;
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** What the answer was grounded on, plus anything the context budget had to
+ *  cut — so a wrong answer can be traced to "the column wasn't in the prompt". */
+function groundingHtml(meta) {
+  if (!meta) return "";
+  const b = meta.budget || {};
+  const parts = [`grounded on <b>${plural(meta.tablesUsed.length, "table")}</b> · <b>${plural(meta.examplesUsed, "example")}</b> retrieved`];
+  if (meta.pinnedTables?.length) {
+    parts.push(`<span title="${esc(meta.pinnedTables.join(", "))}">kept ${plural(meta.pinnedTables.length, "table")} from the previous answer</span>`);
+  }
+  if (b.trimmedTables?.length) {
+    const detail = b.trimmedTables.map((t) => `${t.name}: ${t.shown} of ${t.total} columns`).join("\n");
+    parts.push(`<span class="grounding-note" title="${esc(detail)}">${plural(b.trimmedTables.length, "table")} trimmed to fit</span>`);
+  }
+  if (b.droppedTables?.length) {
+    parts.push(`<span class="grounding-note" title="${esc(b.droppedTables.join("\n"))}">${plural(b.droppedTables.length, "table")} left out — context full</span>`);
+  }
+  const warn = (meta.contextFull || b.overBudget)
+    ? `<div class="grounding-warn">⚠ The prompt filled the model's ${b.numCtx ? `${b.numCtx.toLocaleString()}-token ` : ""}context window, so some context may have been cut. Raise "Context window" in Settings if your machine has the memory.</div>`
+    : "";
+  return `<div class="grounding">${parts.join(" · ")}</div>${warn}`;
 }
 
 function statementCardHtml(m) {
@@ -278,11 +302,21 @@ function statementCardHtml(m) {
     </div>
     ${errDetails}
     <pre class="stmt-sql">${highlightSql(finalAttempt?.sql || "")}</pre>
-    ${succeeded && m.result ? resultBodyHtml(m) : `<div class="stmt-error-detail" style="border-top:1px solid var(--line-soft)">Gave up after ${m.attempts.length} attempts. The last error is shown above — this usually means the context pack needs a better table description or example.</div>`}
+    ${succeeded && m.result ? resultBodyHtml(m) : failureNoteHtml(m.attempts)}
     <div class="stmt-actions">
       <button class="btn btn-ghost btn-sm" data-copy-sql="${esc(finalAttempt?.sql || "")}">Copy SQL</button>
     </div>
   </div>`;
+}
+
+/** Why there is no result. A fatal failure (timeout, auth, warehouse error)
+ *  is shown as-is — rewriting the SQL couldn't have fixed it, so no retry ran. */
+function failureNoteHtml(attempts) {
+  const last = attempts[attempts.length - 1];
+  const text = last?.fatal
+    ? `Stopped: ${last.error} This isn't a problem with the SQL, so no fix was attempted.`
+    : `Gave up after ${plural(attempts.length, "attempt")}. The last error is shown above — this usually means the context pack needs a better table description or example.`;
+  return `<div class="stmt-error-detail" style="border-top:1px solid var(--line-soft)">${esc(text)}</div>`;
 }
 
 /** Result area: a Table/Chart toggle (+ chart controls) when the data is
@@ -414,7 +448,7 @@ function resultTableHtml(r) {
         </tbody>
       </table>
     </div>
-    <div class="result-foot">${r.rowCount} row${r.rowCount === 1 ? "" : "s"}${r.truncated ? " · truncated" : ""}</div>`;
+    <div class="result-foot">${r.rowCount} row${r.rowCount === 1 ? "" : "s"}${r.truncated ? ` · <span title="Raise &quot;Rows per query&quot; in Settings to fetch more">truncated — more rows exist</span>` : ""}</div>`;
 }
 
 const PHASE_LABEL = {
@@ -888,7 +922,7 @@ function retrievalScoresHtml(res) {
 
   const rows = (list) => list.map((r) => `
     <tr style="opacity:${r.used ? 1 : 0.45}">
-      <td style="padding:3px 10px 3px 0">${r.used ? "✓" : ""}</td>
+      <td style="padding:3px 10px 3px 0" title="${r.pinned ? "pinned from the previous answer" : ""}">${r.pinned ? "📌" : r.used ? "✓" : ""}</td>
       <td style="padding:3px 10px 3px 0" class="mono">${esc(r.label)}</td>
       <td style="padding:3px 10px 3px 0; text-align:right">${r.lex.toFixed(2)}</td>
       <td style="padding:3px 10px 3px 0; text-align:right">${r.vec === null ? "—" : r.vec.toFixed(3)}</td>
@@ -902,10 +936,19 @@ function retrievalScoresHtml(res) {
       ${rows(list)}
     </table>`;
 
+  const b = res.budget;
+  const budgetNote = b ? `<div class="card-sub">prompt ≈ ${b.promptTokens.toLocaleString()} tokens of the ${b.numCtx.toLocaleString()}-token window
+        (reserved: ${b.reserved.answer} answer · ${b.reserved.repairs} repairs · ${b.reserved.conversation} conversation)
+        ${b.trimmedTables.length ? ` · trimmed: ${esc(b.trimmedTables.map((t) => `${t.name} (${t.shown}/${t.total} cols)`).join(", "))}` : ""}
+        ${b.droppedTables.length ? ` · left out: ${esc(b.droppedTables.join(", "))}` : ""}
+        ${b.droppedExamples ? ` · ${b.droppedExamples} example(s) didn't fit` : ""}
+        ${b.overBudget ? ` · <span style="color:var(--err)">over budget</span>` : ""}</div>` : "";
+
   return `
     <div class="card" style="padding:12px 14px">
       <div class="card-sub">retrieval: <span class="mono">${esc(res.mode)}</span>${modeNote ? ` — ${esc(modeNote)}` : ""}
         · example floor cos ≥ ${res.scores?.minSimilarity ?? "—"}</div>
+      ${budgetNote}
       ${section("tables", res.scores?.tables)}
       ${section("examples", res.scores?.examples)}
     </div>`;
@@ -1086,6 +1129,16 @@ async function settingsModal() {
     </div>
     <p class="hint">Rebuild the search index from Context pack → Tables after editing descriptions. If embeddings are unavailable, retrieval silently falls back to keyword ranking — the preview tab shows which mode actually ran.</p>
 
+    <div class="diag-head">Limits <span class="diag-tag">context, rows, timeouts</span></div>
+    <div class="grid-2">
+      <div><label>Context window (tokens)</label><input type="number" id="s-num-ctx" min="2048" step="1024" value="${esc(String(s.numCtx))}" class="mono" /></div>
+      <div><label>Rows per query</label><input type="number" id="s-row-limit" min="1" value="${esc(String(s.rowLimit))}" class="mono" /></div>
+      <div><label>LLM timeout (s of silence)</label><input type="number" id="s-llm-timeout" min="10" value="${esc(String(s.llmTimeoutSec))}" class="mono" /></div>
+      <div><label>Query timeout (s)</label><input type="number" id="s-query-timeout" min="10" value="${esc(String(s.queryTimeoutSec))}" class="mono" /></div>
+      <div><label>Repair attempts</label><input type="number" id="s-max-retries" min="0" value="${esc(String(s.maxRetries))}" class="mono" /></div>
+    </div>
+    <p class="hint">The prompt is sized to the context window. A bigger window fits more schema but needs more memory (roughly 1–2 GB per extra 8k tokens on a 14B model). Timed-out queries are cancelled on the warehouse.</p>
+
     <div class="diag-head">Diagnostics <span class="diag-tag">inference speed</span></div>
     ${diagnosticsHtml()}
 
@@ -1107,20 +1160,29 @@ async function settingsModal() {
 
   $("#s-cancel").addEventListener("click", closeModal);
   $("#s-save").addEventListener("click", async () => {
-    await api("/api/settings", {
-      method: "PUT",
-      body: {
-        databricksHost: $("#s-host").value.trim(),
-        databricksToken: $("#s-token").value.trim(),
-        warehouseId: $("#s-wh").value.trim(),
-        ollamaUrl: $("#s-ollama").value.trim(),
-        ollamaModel: $("#s-model").value.trim(),
-        embeddingModel: $("#s-embed-model").value.trim(),
-        retrievalMode: $("#s-retrieval").value,
-        maxTables: $("#s-max-tables").value,
-        maxExamples: $("#s-max-examples").value
-      }
-    });
+    try {
+      await api("/api/settings", {
+        method: "PUT",
+        body: {
+          databricksHost: $("#s-host").value.trim(),
+          databricksToken: $("#s-token").value.trim(),
+          warehouseId: $("#s-wh").value.trim(),
+          ollamaUrl: $("#s-ollama").value.trim(),
+          ollamaModel: $("#s-model").value.trim(),
+          embeddingModel: $("#s-embed-model").value.trim(),
+          retrievalMode: $("#s-retrieval").value,
+          maxTables: $("#s-max-tables").value,
+          maxExamples: $("#s-max-examples").value,
+          numCtx: $("#s-num-ctx").value,
+          rowLimit: $("#s-row-limit").value,
+          llmTimeoutSec: $("#s-llm-timeout").value,
+          queryTimeoutSec: $("#s-query-timeout").value,
+          maxRetries: $("#s-max-retries").value
+        }
+      });
+    } catch (e) {
+      return toast(e.message, true); // e.g. a limit below its minimum — keep the modal open
+    }
     closeModal();
     toast("Settings saved — testing connections…");
     await pollHealth();

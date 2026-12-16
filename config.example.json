@@ -5,5 +5,8 @@
   "ollamaUrl": "http://127.0.0.1:11434",
   "ollamaModel": "qwen3",
   "maxRetries": 2,
-  "rowLimit": 100
+  "rowLimit": 1000,
+  "numCtx": 8192,
+  "llmTimeoutSec": 300,
+  "queryTimeoutSec": 180
 }

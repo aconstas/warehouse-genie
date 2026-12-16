@@ -102,7 +102,7 @@ body {
 .btn-sm { padding: 4px 10px; font-size: 12.5px; }
 .btn-block { width: 100%; text-align: left; }
 
-input[type="text"], input[type="password"], textarea, select {
+input[type="text"], input[type="password"], input[type="number"], textarea, select {
   width: 100%; background: var(--bg); border: 1px solid var(--line);
   color: var(--text); border-radius: 8px; padding: 8px 10px;
   font-family: var(--sans); font-size: 13.5px;
@@ -315,6 +315,8 @@ table.result tr:hover td { background: var(--surface-2); }
   margin-top: 8px; font-family: var(--mono); font-size: 11px; color: var(--faint);
 }
 .grounding b { color: var(--muted); font-weight: 500; }
+.grounding-note { color: var(--amber); cursor: help; }
+.grounding-warn { margin-top: 6px; font-size: 12px; color: var(--amber); }
 
 .composer { border-top: 1px solid var(--line-soft); padding: 14px 0 18px; background: var(--bg); }
 .composer-row { display: flex; gap: 10px; }

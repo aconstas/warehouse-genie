@@ -26,33 +26,44 @@ First launch:
 3. Write **descriptions and synonyms** for each table, add **instructions** (metric definitions, fiscal calendar, default filters), and add a few **example** question→SQL pairs.
 4. **Ask** something.
 
-A demo context pack (`context-pack.json`) ships with the repo so you can see what good curation looks like — replace it with your own via sync, or Import a pack JSON someone shared with you.
+No context pack ships with the repo (`context-pack.json` is gitignored because it describes internal schemas). Build one by syncing a schema as above, or **Import** a pack JSON someone shared with you — imports are validated, and a malformed pack is rejected with the path to the problem (e.g. `tables[3] (main.gold.sales).columns must be a list`).
+
+Run the tests with `npm test` (no Ollama or Databricks needed — both are stubbed).
 
 ## Architecture
 
 ```
 public/           vanilla JS SPA (chat + context pack editor)
 server.js         Express, binds 127.0.0.1 only
-lib/agent.js      the loop: build prompt → generate → execute → retry on error → summarize
+lib/agent.js      the loop: build prompt → generate → guard → execute → repair on error → summarize
+lib/prompt.js     system prompt assembly, sized to the model's context window
+lib/sqlGuard.js   read-only statement check (escape-aware SQL lexer)
 lib/retrieval.js  hybrid ranking of tables + examples per question (keyword + embeddings)
 lib/embeddings.js embedding cache + cosine search over the pack (per-space JSON sidecar)
 lib/databricks.js SQL Statement Execution API + information_schema metadata sync
 lib/ollama.js     local chat completions (strips qwen3 <think> blocks) + embeddings
-lib/contextPack.js versioned JSON store — the "Genie space"
+lib/contextPack.js versioned JSON store — the "Genie space" — with schema validation
 lib/config.js     config.json settings, env-var overrides
+lib/http.js       timeouts and cancellation shared by the Ollama and Databricks clients
 ```
 
 The agent turn, end to end:
 
 1. Retrieve the most relevant tables and example pairs from the context pack. Keyword overlap and embedding similarity are ranked separately and fused (reciprocal rank), so exact identifiers and business-language paraphrases both hit. If Ollama or the embedding model is unavailable, retrieval degrades to keyword-only rather than failing the turn.
-2. Build a system prompt: instructions → table schemas → join hints → retrieved examples → rules.
+2. Build a system prompt — instructions → table schemas → join hints → retrieved examples → rules — **sized to the model's context window** (see below).
 3. Ask Ollama. If the model replies in prose (ambiguous question), that's surfaced as a clarification instead of SQL.
-4. Guardrail: only read statements (`SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`EXPLAIN`) are executed.
-5. Execute via `POST /api/2.0/sql/statements` (30s wait + polling, `row_limit` capped).
-6. On failure, the Databricks error is fed back to the model for a fix — up to 2 retries. Every attempt is visible in the UI's statement trail.
-7. A second small LLM call summarizes the result in a sentence or two.
+4. Guardrail: only a single read statement (`SELECT`/`WITH`/`SHOW`/`DESCRIBE`/`EXPLAIN`) is executed. The check lexes the SQL the way Spark does (backslash escapes, `r'…'` raw strings, nested comments) and blocks if any plausible reading exposes a write, a second statement, or a side-effecting function such as `http_request()`.
+5. Execute via `POST /api/2.0/sql/statements`, asynchronously with polling, so the statement can always be cancelled: after **Query timeout**, or as soon as the browser disconnects. All result chunks are read up to **Rows per query**, and truncation is reported.
+6. On a SQL error, the Databricks error is fed back to the model for a fix — up to **Repair attempts** times. Failures rewriting can't fix (timeouts, auth or HTTP errors) stop immediately instead. Every attempt is visible in the UI's statement trail.
+7. A second small LLM call summarizes the result in a sentence or two. It sees totals computed over all returned rows, and is told when the result was cut off so it doesn't state totals for data it never saw.
 
-Follow-up questions work: prior (question, successful SQL) turns are replayed as chat history.
+Follow-up questions work: prior (question, successful SQL) turns are replayed as chat history, the follow-up is retrieved against the previous question as well, and the tables the previous answer queried are always kept in the prompt — so "now break that out by month" still sees the table it is extending.
+
+### Fitting the context window
+
+Ollama silently trims a prompt that doesn't fit its context window (`num_ctx`), which loses schema or history without an error. So the prompt is built against a budget: **Context window** minus room for the answer, for repair rounds, and for the conversation. Tables fill it in rank order; when they don't all fit, wide tables are trimmed to the columns most relevant to the question (plus join keys and dates), and only then are the lowest-ranked tables left out — never the ones a follow-up builds on. Join hints are only included when every table they mention is in the prompt.
+
+The answer's footer says when tables were trimmed or left out (hover for detail), and warns if Ollama reports the window was still full. The **preview** tab shows the token estimate and what was cut for any question.
 
 ## The data team workflow (context pack = Genie space)
 
@@ -68,10 +79,22 @@ The **preview** tab shows the exact prompt built for any question — use it to 
 
 Packs are versioned: every save bumps `version`, which is what you'd key a remote "pack update available" check on in the packaged app.
 
+## Settings
+
+Besides the connections, Settings → **Limits** controls:
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Context window | 8192 | Ollama `num_ctx`. The prompt is sized to it. Larger fits more schema but needs more memory (roughly 1–2 GB per extra 8k tokens on a 14B model). |
+| Rows per query | 1000 | Rows fetched per statement; the prompt asks the model for the same `LIMIT`. |
+| LLM timeout | 300 s | Give up if Ollama sends nothing for this long (a model too large for the machine, a wedged runner). |
+| Query timeout | 180 s | Cancel the statement on the warehouse after this long, including a cold start. |
+| Repair attempts | 2 | How many times a SQL error is sent back to the model for a fix. |
+
 ## Security notes (prototype-grade)
 
 - The server binds `127.0.0.1` only. The PAT is stored in plain text in `config.json` — fine for a personal prototype; the packaged app should use OS keychain storage and Databricks U2M OAuth instead.
-- The read-only statement guard is a client-side convenience, not a substitute for governance. Real enforcement is your PAT's Unity Catalog permissions — consider a token scoped to read-only access.
+- The read-only statement guard is a convenience, not a substitute for governance. It is deliberately strict (it would rather block `'don\'t delete'` than miss a write), but real enforcement is your PAT's Unity Catalog permissions — use a token or service principal that can only read.
 
 ## Porting to Electron
 
@@ -89,5 +112,5 @@ No frontend changes are required — it's a static bundle talking to localhost o
 
 - [x] **Embeddings retrieval**: `nomic-embed-text` via Ollama, fused with the existing keyword score. Vectors live in a per-space JSON sidecar (`.genie/embeddings/<pack>.json`) scanned brute-force — at ~100 tables per space that's microseconds, so `sqlite-vec` would only buy a native dependency (compile on install, `electron-rebuild` per platform). Run `ollama pull nomic-embed-text`, then Context pack → Tables → Rebuild search index.
 - [x] **Streaming**: SQL generation and the answer summary stream token-by-token into the statement card as the model produces them (`/api/chat` streams NDJSON events).
-- [ ] **Result charts**: a bar/line toggle over the result table covers most stakeholder asks.
+- [x] **Result charts**: line/bar/scatter over the result table, opened automatically when the question asks for a trend or chart.
 - [ ] **Feedback loop**: a 👍 on a good answer should offer "save as example" into the pack — that's how the pack compounds.
