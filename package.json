@@ -1,7 +1,7 @@
 {
   "name": "genie-local",
   "version": "0.1.0",
-  "description": "Local Genie-style NL-to-SQL agent for Databricks. Ollama for inference, curated context pack for grounding.",
+  "description": "Local Genie-style NL-to-SQL agent for Databricks. LM Studio for inference, curated context pack for grounding.",
   "main": "server.js",
   "type": "commonjs",
   "scripts": {

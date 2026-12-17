@@ -5,7 +5,11 @@ const { runTurn, summaryPrompt, historyEntry } = require("../lib/agent");
 const { cleanRewrite } = require("../lib/rewrite");
 const { CancelledError } = require("../lib/http");
 
-const CFG = { retrievalMode: "lexical", maxRetries: 2, numCtx: 8192, rowLimit: 1000, ollamaModel: "fake" };
+const CFG = { retrievalMode: "lexical", maxRetries: 2, numCtx: 8192, rowLimit: 1000, chatModel: "fake" };
+
+/** LM Studio's model list, stubbed: by default it doesn't report a context
+ *  length, so the turn sizes for cfg.numCtx. */
+const notReported = async (cfg) => ({ model: cfg.chatModel || "", contextLength: null });
 
 function table(full_name, columns = ["id"], description = "") {
   return { full_name, description, synonyms: [], columns: columns.map((name) => ({ name, type: "STRING", comment: "" })) };
@@ -23,10 +27,10 @@ function fakeModel(replies, { promptTokens = 500 } = {}) {
     const reply = replies.shift();
     if (reply instanceof Error) throw reply;
     if (onToken) onToken(reply);
-    opts.onStats?.({ model: "fake", prompt_eval_count: promptTokens, eval_count: 20, eval_duration: 1e9, total_duration: 2e9, load_duration: 0 });
+    opts.onStats?.({ model: "fake", promptTokens, genTokens: 20, genMs: 1000, totalMs: 2000, firstTokenMs: 500 });
     return reply;
   };
-  return { chatStream, calls };
+  return { chatStream, calls, resolveModel: notReported };
 }
 
 function fakeWarehouse(results) {
@@ -154,7 +158,10 @@ test("summaryPrompt: a small complete result is sent whole, without stats", () =
 
 /* ------------------------------------------------------- context overflow */
 
-const OVERFLOW = new Error('Ollama error 400: {"error":"the prompt is longer than the context length currently available to the model; shorten the prompt, adjust the context length in settings, or use a model with a longer context length"}');
+/** LM Studio's rejection, naming the length the model is loaded with. */
+const overflowAt = (n) => new Error(`LM Studio error 400: Trying to keep the first 9000 tokens when context the overflows. However, the model is loaded with context length of only ${n} tokens, which is not enough. Try to load the model with a larger context length, or provide a shorter input`);
+/** A rejection that doesn't say how long the context is. */
+const OVERFLOW = new Error("LM Studio error 400: the prompt is longer than the context length currently available to the model");
 
 function widePack(instructions = "") {
   const tables = [];
@@ -167,20 +174,64 @@ function widePack(instructions = "") {
 }
 
 /** Rejects any conversation whose system prompt is longer than maxChars,
- *  the way a real Ollama with a smaller usable window would. */
-function cappedModel(maxChars) {
+ *  the way LM Studio does for a prompt over the loaded context. */
+function cappedModel(maxChars, error = OVERFLOW) {
   const sizes = [];
   const chatStream = async (cfg, messages, opts, onToken) => {
     const system = messages[0].role === "system" ? messages[0].content : "";
     sizes.push(system.length);
-    if (system.length > maxChars) throw OVERFLOW;
-    opts.onStats?.({ model: "fake", prompt_eval_count: 100, eval_count: 10, eval_duration: 1e9 });
+    if (system.length > maxChars) throw error;
+    opts.onStats?.({ model: "fake", promptTokens: 100, genTokens: 10, genMs: 1000 });
     return system ? SQL : "ok";
   };
-  return { chatStream, sizes };
+  return { chatStream, sizes, resolveModel: notReported };
 }
 
-test("runTurn: a prompt Ollama rejects as too long is rebuilt smaller and retried", async () => {
+test("runTurn: sizes the prompt for the context length LM Studio reports", async () => {
+  const model = fakeModel([SQL, "ok"]);
+  const seen = [];
+  const chatStream = (cfg, ...rest) => { seen.push(cfg); return model.chatStream(cfg, ...rest); };
+  const resolveModel = async () => ({ model: "qwen/qwen3-8b", contextLength: 16384 });
+  const turn = await runTurn({ cfg: CFG, pack: PACK, question: "total spend", deps: { ...model, chatStream, resolveModel, ...fakeWarehouse([OK]) } });
+  assert.equal(turn.meta.budget.numCtx, 16384);
+  assert.equal(turn.stats.numCtx, 16384);
+  assert.equal(turn.stats.contextSource, "lmstudio");
+  assert.ok(seen.every((c) => c.chatModel === "qwen/qwen3-8b" && c.numCtx === 16384));
+});
+
+test("runTurn: falls back to the setting when LM Studio doesn't report a length", async () => {
+  const model = fakeModel([SQL, "ok"]);
+  const turn = await runTurn({ cfg: { ...CFG, numCtx: 12288 }, pack: PACK, question: "total spend", deps: { ...model, ...fakeWarehouse([OK]) } });
+  assert.equal(turn.meta.budget.numCtx, 12288);
+  assert.equal(turn.stats.contextSource, "settings");
+});
+
+test("runTurn: no model loaded in LM Studio ends the turn with that message", async () => {
+  const model = fakeModel([]);
+  const resolveModel = async () => { throw new Error("No model is loaded in LM Studio."); };
+  await assert.rejects(
+    runTurn({ cfg: CFG, pack: PACK, question: "x", deps: { ...model, resolveModel, ...fakeWarehouse([]) } }),
+    /No model is loaded/
+  );
+  assert.equal(model.calls.length, 0);
+});
+
+test("runTurn: rebuilds for the context length LM Studio's rejection names", async () => {
+  // Sized for 16k first; LM Studio says the model is loaded with 4096.
+  const model = cappedModel(12_000, overflowAt(4096));
+  const turn = await runTurn({ cfg: { ...CFG, numCtx: 16384 }, pack: widePack(), question: "total spend", deps: { ...model, ...fakeWarehouse([OK]) } });
+  assert.equal(turn.kind, "sql");
+  const sqlCalls = model.sizes.filter((n) => n > 0); // the summary call has no system prompt
+  assert.equal(sqlCalls.length, 2, "one retry, sized for 4096 straight away");
+  assert.ok(sqlCalls[1] < sqlCalls[0]);
+  assert.equal(turn.meta.budget.numCtx, 4096);
+  assert.equal(turn.meta.budget.budgetScale, 1);
+  assert.equal(turn.stats.numCtx, 4096);
+  assert.equal(turn.stats.contextSource, "lmstudio");
+  assert.equal(turn.meta.contextFull, true, "the footer should warn");
+});
+
+test("runTurn: a prompt LM Studio rejects as too long is rebuilt smaller and retried", async () => {
   const model = cappedModel(12_000);
   const wh = fakeWarehouse([OK]);
   const turn = await runTurn({ cfg: CFG, pack: widePack(), question: "total spend", deps: { ...model, ...wh } });
@@ -196,7 +247,7 @@ test("runTurn: gives a usable message when the prompt never fits", async () => {
   const wh = fakeWarehouse([]);
   await assert.rejects(
     runTurn({ cfg: CFG, pack: widePack(), question: "total spend", deps: { ...model, ...wh } }),
-    (e) => e.code === "CONTEXT_OVERFLOW" && /Raise "Context window" in Settings/.test(e.message) && /longer than the context length/.test(e.message)
+    (e) => e.code === "CONTEXT_OVERFLOW" && /lms load fake --context-length 16384/.test(e.message) && /longer than the context length/.test(e.message)
   );
   assert.equal(model.sizes.length, 3, "first try plus two smaller rebuilds");
 });
@@ -209,8 +260,8 @@ test("runTurn: points at the instructions when they are what doesn't fit", async
   );
 });
 
-test("runTurn: other Ollama errors are not retried", async () => {
-  const model = fakeModel([new Error("Ollama error 500: model runner crashed")]);
+test("runTurn: other LM Studio errors are not retried", async () => {
+  const model = fakeModel([new Error("LM Studio error 500: model runner crashed")]);
   await assert.rejects(
     runTurn({ cfg: CFG, pack: PACK, question: "x", deps: { ...model, ...fakeWarehouse([]) } }),
     /runner crashed/

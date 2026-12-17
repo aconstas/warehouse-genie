@@ -150,3 +150,11 @@ test("retrieve: reports per-candidate scores for the preview tab", async () => {
   assert.equal(scores.tables[0].vec, null, "no vector signal in lexical mode");
   assert.equal(scores.tables.at(-1).used, false);
 });
+
+test("prefixesFor: nomic gets its search prefixes whatever the server calls it", () => {
+  const { prefixesFor } = require("../lib/embeddings");
+  for (const id of ["text-embedding-nomic-embed-text-v1.5", "nomic-embed-text", "nomic-embed-text:latest"]) {
+    assert.deepEqual(prefixesFor(id), { doc: "search_document: ", query: "search_query: " }, id);
+  }
+  assert.deepEqual(prefixesFor("text-embedding-bge-small-en-v1.5"), { doc: "", query: "" });
+});

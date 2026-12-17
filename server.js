@@ -5,7 +5,7 @@ const crypto = require("crypto");
 const config = require("./lib/config");
 const contextPack = require("./lib/contextPack");
 const databricks = require("./lib/databricks");
-const ollama = require("./lib/ollama");
+const lmstudio = require("./lib/lmstudio");
 const embeddings = require("./lib/embeddings");
 const agent = require("./lib/agent");
 const { CancelledError, isCancelled } = require("./lib/http");
@@ -49,7 +49,7 @@ function logTurnMetrics(stats) {
   const rate = stats.genTokPerSec != null ? `${stats.genTokPerSec} tok/s` : "n/a";
   console.log(
     `[turn] model=${stats.model} gen=${stats.genTokens}tok/${stats.genSeconds}s=${rate} ` +
-    `prompt=${stats.promptTokens}tok calls=${stats.llmCalls} wall=${stats.wallSeconds}s`
+    `prompt=${stats.promptTokens}tok calls=${stats.llmCalls} wall=${stats.wallSeconds}s ctx=${stats.numCtx}(${stats.contextSource})`
   );
 }
 
@@ -193,7 +193,7 @@ const NUMERIC_SETTINGS = {
 
 const SETTINGS_KEYS = [
   "databricksHost", "databricksToken", "warehouseId",
-  "ollamaUrl", "ollamaModel", "embeddingModel", "retrievalMode",
+  "lmStudioUrl", "chatModel", "embeddingModel", "retrievalMode",
   ...Object.keys(NUMERIC_SETTINGS)
 ];
 
@@ -214,6 +214,9 @@ app.put("/api/settings", (req, res) => {
       patch[key] = Math.floor(n);
     }
   }
+  if (patch.lmStudioUrl !== undefined && !/^https?:\/\/\S+$/i.test(String(patch.lmStudioUrl))) {
+    return res.status(400).json({ error: "LM Studio URL must start with http:// or https://" });
+  }
   if (patch.retrievalMode !== undefined && !RETRIEVAL_MODES.includes(patch.retrievalMode)) {
     return res.status(400).json({ error: `retrievalMode must be one of ${RETRIEVAL_MODES.join(", ")}` });
   }
@@ -224,22 +227,23 @@ app.put("/api/settings", (req, res) => {
 
 app.get("/api/health", async (_req, res) => {
   const cfg = config.load();
-  const [db, llm] = await Promise.all([databricks.health(cfg), ollama.health(cfg)]);
-  res.json({ databricks: db, ollama: llm });
+  const [db, llm] = await Promise.all([databricks.health(cfg), lmstudio.health(cfg)]);
+  res.json({ databricks: db, llm });
 });
 
-/* List models installed in the user's Ollama so Settings can offer a dropdown.
-   Optional ?url= previews a host the user has typed but not yet saved. */
-app.get("/api/ollama/models", async (req, res) => {
+/* List the models downloaded in LM Studio so Settings can offer dropdowns:
+   [{ id, type: "llm"|"embeddings", loaded, contextLength, maxContextLength }].
+   Optional ?url= previews a server the user has typed but not yet saved. */
+app.get("/api/models", async (req, res) => {
   const cfg = config.load();
   if (req.query.url) {
     if (!/^https?:\/\//i.test(String(req.query.url))) {
       return res.status(400).json({ ok: false, models: [], error: "URL must start with http:// or https://" });
     }
-    cfg.ollamaUrl = String(req.query.url);
+    cfg.lmStudioUrl = String(req.query.url);
   }
   try {
-    const models = await ollama.listModels(cfg);
+    const models = await lmstudio.listModels(cfg);
     res.json({ ok: true, models });
   } catch (e) {
     res.json({ ok: false, models: [], error: e.message });
@@ -251,8 +255,11 @@ app.get("/api/ollama/models", async (req, res) => {
 app.post("/api/prompt-preview", async (req, res) => {
   const { question } = req.body || {};
   try {
+    // Sized like a real turn: for the context the loaded model has.
+    const saved = config.load();
+    const cfg = await agent.resolveTurnConfig(saved).catch(() => saved);
     const built = await agent.buildSystemPrompt({
-      cfg: config.load(),
+      cfg,
       pack: contextPack.load(),
       question: question || ""
     });

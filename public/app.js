@@ -116,7 +116,7 @@ async function pollHealth() {
   } catch {
     state.health = null;
   }
-  for (const [key, id] of [["databricks", "#health-databricks"], ["ollama", "#health-ollama"]]) {
+  for (const [key, id] of [["databricks", "#health-databricks"], ["llm", "#health-llm"]]) {
     const el = $(id);
     const h = state.health?.[key];
     el.classList.toggle("ok", Boolean(h?.ok));
@@ -282,7 +282,7 @@ function groundingHtml(meta) {
     parts.push(`<span class="grounding-note" title="${esc(tip)}">${plural(b.historyDropped, "earlier turn")} not sent</span>`);
   }
   const warn = (meta.contextFull || b.overBudget)
-    ? `<div class="grounding-warn">⚠ The prompt filled the model's ${b.numCtx ? `${b.numCtx.toLocaleString()}-token ` : ""}context window, so some context may have been cut. Raise "Context window" in Settings if your machine has the memory.</div>`
+    ? `<div class="grounding-warn">⚠ The prompt filled the model's ${b.numCtx ? `${b.numCtx.toLocaleString()}-token ` : ""}context window, so some context may have been cut. If your machine has the memory, load the model in LM Studio with a larger context length.</div>`
     : "";
   return `<div class="grounding">${parts.join(" · ")}</div>${warn}`;
 }
@@ -1070,46 +1070,63 @@ function diagnosticsHtml() {
     <div class="diag">
       <div class="diag-row"><span>Last query</span><b>${rate} tok/s</b></div>
       <div class="diag-sub">${last.genTokens} generated · ${last.promptTokens} prompt tokens · ${last.llmCalls} model call${last.llmCalls === 1 ? "" : "s"}</div>
-      <div class="diag-sub">${last.wallSeconds}s total · ${last.totalModelSeconds}s model${last.loadSeconds ? ` · ${last.loadSeconds}s load` : ""} · ${esc(last.model)}</div>
+      <div class="diag-sub">${last.wallSeconds}s total · ${last.totalModelSeconds}s model${last.firstTokenSeconds ? ` · ${last.firstTokenSeconds}s to first token` : ""} · ${esc(last.model)}</div>
+      ${last.numCtx ? `<div class="diag-sub">${last.numCtx.toLocaleString()}-token context ${last.contextSource === "lmstudio" ? "(as loaded in LM Studio)" : "(from Settings — LM Studio didn't report it)"}</div>` : ""}
       <div class="diag-row" style="margin-top:8px"><span>Session (${history.length} quer${history.length === 1 ? "y" : "ies"})</span><b>${avg} tok/s avg</b></div>
     </div>`;
 }
 
-/** Fill the model <select> with the models installed in the configured Ollama.
- *  `preselect` (the saved model) wins on first open; afterwards we keep whatever
- *  is currently chosen. The saved/chosen model is always kept as an option even
- *  if it isn't installed (or Ollama is down), so Save never loses it. */
+/** Fill a model <select> with the models downloaded in LM Studio: chat models
+ *  for "s-model" (plus "Auto", the model LM Studio has loaded), embedding
+ *  models for "s-embed-model". `preselect` (the saved model) wins on first
+ *  open; afterwards we keep whatever is currently chosen. The saved/chosen
+ *  model is always kept as an option even if LM Studio doesn't list it (or
+ *  isn't running), so Save never loses it. */
 async function refreshModels(preselect, selId = "s-model") {
   const sel = $(`#${selId}`);
   const status = $(`#${selId}-status`);
   if (!sel) return;
+  const chat = selId === "s-model";
   const want = (preselect ?? sel.value ?? "").trim();
-  const url = $("#s-ollama")?.value.trim();
+  const url = $("#s-lmstudio")?.value.trim();
 
   status.textContent = "Loading models…";
   let data;
   try {
-    data = await api("/api/ollama/models" + (url ? `?url=${encodeURIComponent(url)}` : ""));
+    data = await api("/api/models" + (url ? `?url=${encodeURIComponent(url)}` : ""));
   } catch {
     data = { ok: false, models: [] };
   }
 
-  const models = data.models || [];
-  // Same readiness rule as the server health check: exact, else a tag of the family.
-  const matches = (m) => m === want || (want && m.startsWith(want + ":"));
-  const installedMatch = models.find((m) => m === want) || models.find((m) => matches(m));
-  const options = [...models];
-  if (want && !installedMatch) options.unshift(want); // keep the current setting selectable
-  const selectedVal = installedMatch || want || options[0] || "";
+  const all = data.models || [];
+  const models = all.filter((m) => (chat ? m.type !== "embeddings" : m.type === "embeddings"));
+  // Same matching as the server: exact, else with or without the publisher prefix.
+  const lower = want.toLowerCase();
+  const found = !want ? null
+    : models.find((m) => m.id === want) || models.find((m) => m.id.toLowerCase() === lower) ||
+      models.find((m) => m.id.toLowerCase().endsWith("/" + lower) || lower.endsWith("/" + m.id.toLowerCase()));
+  const describe = (m) => [
+    m.id,
+    m.loaded ? "loaded" : "",
+    m.loaded && m.contextLength ? `${m.contextLength.toLocaleString()} ctx` : ""
+  ].filter(Boolean).join(" · ");
 
-  sel.innerHTML = options.map((m) => {
-    const label = (m === want && !installedMatch) ? `${m} (not installed)` : m;
-    return `<option value="${esc(m)}" ${m === selectedVal ? "selected" : ""}>${esc(label)}</option>`;
-  }).join("");
+  const options = models.map((m) => ({ value: m.id, label: describe(m) }));
+  if (want && !found) options.unshift({ value: want, label: `${want} (not in LM Studio)` });
+  if (chat) {
+    const loaded = models.find((m) => m.loaded);
+    options.unshift({ value: "", label: `Auto — the model loaded in LM Studio${loaded ? ` (now ${loaded.id})` : ""}` });
+  }
+  const selectedVal = found ? found.id : want || (options[0]?.value ?? "");
+  sel.innerHTML = options.map((o) =>
+    `<option value="${esc(o.value)}" ${o.value === selectedVal ? "selected" : ""}>${esc(o.label)}</option>`).join("");
 
-  if (!data.ok) status.textContent = "Ollama not reachable — start it and click ↻";
-  else if (want && !installedMatch) status.textContent = `Not installed — run: ollama pull ${want}`;
-  else status.textContent = `${models.length} model${models.length === 1 ? "" : "s"} installed`;
+  const kind = chat ? "chat model" : "embedding model";
+  if (!data.ok) status.textContent = "LM Studio not reachable — start its server (Developer tab, or: lms server start) and click ↻";
+  else if (want && !found) status.textContent = `Not in LM Studio — download it there (or: lms get ${want})`;
+  else if (chat && found && found.loaded === false) status.textContent = `Not loaded — load it in LM Studio with a context length of 8192 or more (or: lms load ${found.id} --context-length 16384)`;
+  else if (chat && found?.loaded && found.contextLength && found.contextLength < 8192) status.textContent = `Loaded with only ${found.contextLength.toLocaleString()} tokens of context — reload it with 8192 or more for room to fit the schema`;
+  else status.textContent = `${models.length} ${kind}${models.length === 1 ? "" : "s"} in LM Studio`;
 }
 
 async function settingsModal() {
@@ -1123,12 +1140,12 @@ async function settingsModal() {
     <input type="password" id="s-token" value="${esc(s.databricksToken)}" placeholder="dapi…" class="mono" />
     <label>SQL warehouse ID</label>
     <input type="text" id="s-wh" value="${esc(s.warehouseId)}" placeholder="abc123def456" class="mono" />
-    <label>Ollama URL</label>
-    <input type="text" id="s-ollama" value="${esc(s.ollamaUrl)}" class="mono" />
+    <label>LM Studio server URL</label>
+    <input type="text" id="s-lmstudio" value="${esc(s.lmStudioUrl)}" placeholder="http://127.0.0.1:1234" class="mono" />
     <label>Model</label>
     <div style="display:flex; gap:8px; align-items:center">
       <select id="s-model" class="mono"></select>
-      <button class="btn btn-sm" id="s-model-refresh" type="button" title="Reload installed models">↻</button>
+      <button class="btn btn-sm" id="s-model-refresh" type="button" title="Reload models from LM Studio">↻</button>
     </div>
     <div class="hint" id="s-model-status" style="margin-top:6px">Loading models…</div>
 
@@ -1143,7 +1160,7 @@ async function settingsModal() {
     <label>Embedding model</label>
     <div style="display:flex; gap:8px; align-items:center">
       <select id="s-embed-model" class="mono"></select>
-      <button class="btn btn-sm" id="s-embed-refresh" type="button" title="Reload installed models">↻</button>
+      <button class="btn btn-sm" id="s-embed-refresh" type="button" title="Reload models from LM Studio">↻</button>
     </div>
     <div class="hint" id="s-embed-model-status" style="margin-top:6px">Loading models…</div>
     <div class="grid-2">
@@ -1154,13 +1171,13 @@ async function settingsModal() {
 
     <div class="diag-head">Limits <span class="diag-tag">context, rows, timeouts</span></div>
     <div class="grid-2">
-      <div><label>Context window (tokens)</label><input type="number" id="s-num-ctx" min="2048" step="1024" value="${esc(String(s.numCtx))}" class="mono" /></div>
+      <div><label>Context length if not reported</label><input type="number" id="s-num-ctx" min="2048" step="1024" value="${esc(String(s.numCtx))}" class="mono" /></div>
       <div><label>Rows per query</label><input type="number" id="s-row-limit" min="1" value="${esc(String(s.rowLimit))}" class="mono" /></div>
       <div><label>LLM timeout (s of silence)</label><input type="number" id="s-llm-timeout" min="10" value="${esc(String(s.llmTimeoutSec))}" class="mono" /></div>
       <div><label>Query timeout (s)</label><input type="number" id="s-query-timeout" min="10" value="${esc(String(s.queryTimeoutSec))}" class="mono" /></div>
       <div><label>Repair attempts</label><input type="number" id="s-max-retries" min="0" value="${esc(String(s.maxRetries))}" class="mono" /></div>
     </div>
-    <p class="hint">The prompt is sized to the context window. A bigger window fits more schema but needs more memory (roughly 1–2 GB per extra 8k tokens on a 14B model). Timed-out queries are cancelled on the warehouse.</p>
+    <p class="hint">The prompt is sized to the context length the model is loaded with in LM Studio; the setting above is only used when LM Studio doesn't report it. To fit more schema, load the model with a larger context length — it needs more memory (roughly 1–2 GB per extra 8k tokens on a 14B model). Timed-out queries are cancelled on the warehouse.</p>
 
     <div class="diag-head">Diagnostics <span class="diag-tag">inference speed</span></div>
     ${diagnosticsHtml()}
@@ -1170,13 +1187,13 @@ async function settingsModal() {
       <button class="btn btn-primary" id="s-save">Save & test</button>
     </div>`);
 
-  // Populate the model dropdown from the user's Ollama; refresh on demand or
-  // when the URL changes.
-  refreshModels(s.ollamaModel);
+  // Populate the model dropdowns from LM Studio; refresh on demand or when the
+  // URL changes.
+  refreshModels(s.chatModel);
   refreshModels(s.embeddingModel, "s-embed-model");
   $("#s-model-refresh").addEventListener("click", () => refreshModels());
   $("#s-embed-refresh").addEventListener("click", () => refreshModels(undefined, "s-embed-model"));
-  $("#s-ollama").addEventListener("change", () => {
+  $("#s-lmstudio").addEventListener("change", () => {
     refreshModels();
     refreshModels(undefined, "s-embed-model");
   });
@@ -1190,8 +1207,8 @@ async function settingsModal() {
           databricksHost: $("#s-host").value.trim(),
           databricksToken: $("#s-token").value.trim(),
           warehouseId: $("#s-wh").value.trim(),
-          ollamaUrl: $("#s-ollama").value.trim(),
-          ollamaModel: $("#s-model").value.trim(),
+          lmStudioUrl: $("#s-lmstudio").value.trim(),
+          chatModel: $("#s-model").value.trim(),
           embeddingModel: $("#s-embed-model").value.trim(),
           retrievalMode: $("#s-retrieval").value,
           maxTables: $("#s-max-tables").value,
@@ -1210,8 +1227,8 @@ async function settingsModal() {
     toast("Settings saved — testing connections…");
     await pollHealth();
     const h = state.health;
-    if (h?.databricks?.ok && h?.ollama?.ok) toast("Connected to Databricks and Ollama ✓");
-    else toast(`${!h?.databricks?.ok ? "Databricks: " + (h?.databricks?.detail || "failed") : ""} ${!h?.ollama?.ok ? "· Ollama: " + (h?.ollama?.detail || "failed") : ""}`.trim(), true);
+    if (h?.databricks?.ok && h?.llm?.ok) toast("Connected to Databricks and LM Studio ✓");
+    else toast(`${!h?.databricks?.ok ? "Databricks: " + (h?.databricks?.detail || "failed") : ""} ${!h?.llm?.ok ? "· LM Studio: " + (h?.llm?.detail || "failed") : ""}`.trim(), true);
   });
 }
 
