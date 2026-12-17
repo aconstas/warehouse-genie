@@ -33,10 +33,14 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: "10mb" }));
 app.use(express.static(path.join(__dirname, "public")));
 
-// In-memory conversation state: id -> [{question, sql}]. Capped so a long-lived
-// process can't grow it without bound; oldest conversations are evicted first.
+// In-memory conversation state: id -> history entries (see historyEntry in
+// lib/prompt.js). Capped so a long-lived process can't grow it without bound;
+// oldest conversations are evicted first.
 const conversations = new Map();
 const MAX_CONVERSATIONS = 200;
+// Turns kept per conversation. How many of these reach the model is decided per
+// call by token budget, oldest left out first — this is only the outer bound.
+const MAX_TURNS_KEPT = 20;
 
 /** One concise line per finished turn — inference speed for admins watching the
  *  terminal (the durable record; the UI Diagnostics panel is session-scoped). */
@@ -100,11 +104,12 @@ app.post("/api/chat", async (req, res) => {
 
     const turn = await agent.runTurn({ cfg, pack, question: message.trim(), history, onEvent: send, signal: abort.signal });
 
-    // Remember successful turns so follow-ups ("now break that out by month") work
-    const lastGoodSql = turn.attempts?.findLast?.((a) => a.status === "succeeded")?.sql;
-    if (lastGoodSql) {
-      history.push({ question: message.trim(), sql: lastGoodSql });
-      rememberConversation(convId, history.slice(-8));
+    // Remember the turn so follow-ups work: successful SQL ("now break that out
+    // by month") and clarifying questions (so a reply like "T1" has context).
+    const entry = agent.historyEntry(message.trim(), turn);
+    if (entry) {
+      history.push(entry);
+      rememberConversation(convId, history.slice(-MAX_TURNS_KEPT));
     }
 
     logTurnMetrics(turn.stats);

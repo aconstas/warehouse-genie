@@ -1,7 +1,8 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { runTurn, summaryPrompt } = require("../lib/agent");
+const { runTurn, summaryPrompt, historyEntry } = require("../lib/agent");
+const { cleanRewrite } = require("../lib/rewrite");
 const { CancelledError } = require("../lib/http");
 
 const CFG = { retrievalMode: "lexical", maxRetries: 2, numCtx: 8192, rowLimit: 1000, ollamaModel: "fake" };
@@ -96,14 +97,17 @@ test("runTurn: a follow-up keeps the previous answer's table and replays history
   for (let i = 0; i < 12; i++) tables.push(table(`c.s.monthly_${i}`, ["month"], "breakdown by month"));
   tables.push(table("c.s.fact_spend", ["platform", "spend", "day"], "daily spend"));
   const pack = { ...PACK, tables };
-  const model = fakeModel([SQL, "ok"]);
+  // The rewrite fails here, so this exercises the pinning fallback on its own.
+  const model = fakeModel([new Error("rewrite unavailable"), SQL, "ok"]);
   const wh = fakeWarehouse([OK]);
   const history = [{ question: "total spend by platform", sql: "SELECT platform, SUM(spend) FROM c.s.fact_spend GROUP BY 1" }];
   const turn = await runTurn({ cfg: { ...CFG, maxTables: 3 }, pack, question: "now break that out by month", history, deps: { ...model, ...wh } });
   assert.deepEqual(turn.meta.pinnedTables, ["c.s.fact_spend"]);
-  const system = model.calls[0][0].content;
-  assert.match(system, /TABLE c\.s\.fact_spend/);
-  assert.equal(model.calls[0][1].content, "total spend by platform");
+  assert.equal(turn.interpreted, null);
+  const sqlCall = model.calls[1];
+  assert.match(sqlCall[0].content, /TABLE c\.s\.fact_spend/);
+  assert.equal(sqlCall[1].content, "total spend by platform");
+  assert.equal(sqlCall.at(-1).content, "now break that out by month");
 });
 
 test("runTurn: flags a prompt that filled the context window", async () => {
@@ -212,4 +216,107 @@ test("runTurn: other Ollama errors are not retried", async () => {
     /runner crashed/
   );
   assert.equal(model.calls.length, 1);
+});
+
+test("runTurn: a reply to a clarifying question replays the chain and is remembered", async () => {
+  const model = fakeModel(["GMA T1 win rate over 2026 for Genesis", "Which audience cut?"]);
+  const history = [
+    { question: "can you show me the GMA winrate over 2026?", text: "Which site tier: T1 or T3?" },
+    { question: "GMA T1", text: "Which brand?" }
+  ];
+  const turn = await runTurn({ cfg: CFG, pack: PACK, question: "Genesis", history, deps: { ...model, ...fakeWarehouse([]) } });
+  assert.deepEqual(model.calls[1].slice(1).map((m) => [m.role, m.content]), [
+    ["user", "can you show me the GMA winrate over 2026?"],
+    ["assistant", "Which site tier: T1 or T3?"],
+    ["user", "GMA T1"],
+    ["assistant", "Which brand?"],
+    ["user", "GMA T1 win rate over 2026 for Genesis"]
+  ]);
+  assert.equal(turn.kind, "text");
+  assert.deepEqual(historyEntry("Genesis", turn), {
+    question: "Genesis", standalone: "GMA T1 win rate over 2026 for Genesis", text: "Which audience cut?"
+  });
+});
+
+test("runTurn: the summary after a clarification sees the whole request", async () => {
+  const model = fakeModel(["GMA T1 win rate over 2026", SQL, "Win rate was 10."]);
+  const history = [{ question: "GMA winrate over 2026?", text: "Which site tier?" }];
+  await runTurn({ cfg: CFG, pack: PACK, question: "T1", history, deps: { ...model, ...fakeWarehouse([OK]) } });
+  assert.match(model.calls[2][0].content, /Question: GMA T1 win rate over 2026\n/);
+});
+
+test("runTurn: without a rewrite, the summary joins the clarification chain itself", async () => {
+  const model = fakeModel([new Error("rewrite unavailable"), SQL, "Win rate was 10."]);
+  const history = [{ question: "GMA winrate over 2026?", text: "Which site tier?" }];
+  await runTurn({ cfg: CFG, pack: PACK, question: "T1", history, deps: { ...model, ...fakeWarehouse([OK]) } });
+  assert.match(model.calls[2][0].content, /Question: GMA winrate over 2026\?\nT1/);
+});
+
+/* ------------------------------------------------------------ rewrite step */
+
+test("runTurn: the first message of a conversation is not rewritten", async () => {
+  const model = fakeModel([SQL, "ok"]);
+  const turn = await runTurn({ cfg: CFG, pack: PACK, question: "total spend", deps: { ...model, ...fakeWarehouse([OK]) } });
+  assert.equal(model.calls.length, 2, "SQL + summary, no rewrite call");
+  assert.equal(turn.interpreted, null);
+});
+
+test("runTurn: a follow-up is rewritten, shown, and drives the SQL call", async () => {
+  const model = fakeModel(["Total spend by platform, by month", SQL, "ok"]);
+  const events = [];
+  const history = [{ question: "total spend by platform", sql: "SELECT platform, SUM(spend) FROM c.s.fact_spend GROUP BY 1", summary: "Meta led with 10." }];
+  const turn = await runTurn({ cfg: CFG, pack: PACK, question: "now by month", history, onEvent: (e) => events.push(e), deps: { ...model, ...fakeWarehouse([OK]) } });
+
+  const [rewriteCall, sqlCall] = model.calls;
+  assert.match(rewriteCall[0].content, /standalone question/);
+  assert.match(rewriteCall[1].content, /User: total spend by platform\nAssistant ran: SELECT platform/);
+  assert.match(rewriteCall[1].content, /Assistant said: Meta led with 10\./);
+  assert.match(rewriteCall[1].content, /Latest message: now by month/);
+
+  assert.equal(turn.interpreted, "Total spend by platform, by month");
+  assert.deepEqual(events.find((e) => e.type === "interpreted"), { type: "interpreted", question: "Total spend by platform, by month" });
+  // The past answer's result opens the next user message, not the assistant's.
+  assert.equal(sqlCall[2].content, "```sql\nSELECT platform, SUM(spend) FROM c.s.fact_spend GROUP BY 1\n```");
+  assert.equal(sqlCall.at(-1).content, "(Result of your last query, as shown to me) Meta led with 10.\n\nTotal spend by platform, by month");
+  assert.equal(turn.stats.llmCalls, 3);
+});
+
+test("runTurn: an unusable rewrite is ignored", async () => {
+  for (const reply of ["", "```sql\nSELECT 1\n```", "SELECT 1 FROM t"]) {
+    const model = fakeModel([reply, SQL, "ok"]);
+    const history = [{ question: "total spend", sql: "SELECT 1" }];
+    const turn = await runTurn({ cfg: CFG, pack: PACK, question: "and by platform?", history, deps: { ...model, ...fakeWarehouse([OK]) } });
+    assert.equal(turn.interpreted, null, JSON.stringify(reply));
+    assert.equal(model.calls[1].at(-1).content, "and by platform?");
+  }
+});
+
+test("runTurn: a long conversation loses its oldest turns, never the system prompt", async () => {
+  const history = Array.from({ length: 20 }, (_, i) => ({
+    question: `question ${i}`, sql: `SELECT ${i} FROM c.s.fact_spend -- ${"x".repeat(400)}`, summary: `answer ${i}`
+  }));
+  const model = fakeModel(["question 20, rewritten", SQL, "ok"]);
+  const turn = await runTurn({ cfg: { ...CFG, numCtx: 4096 }, pack: PACK, question: "question 20", history, deps: { ...model, ...fakeWarehouse([OK]) } });
+
+  const [rewriteCall, sqlCall] = model.calls;
+  assert.match(rewriteCall[0].content, /^You rewrite the latest message/);
+  assert.ok(!rewriteCall[1].content.includes("question 0\n"), "oldest turn left out of the rewrite");
+  assert.match(rewriteCall[1].content, /question 19/);
+
+  assert.equal(sqlCall[0].role, "system");
+  assert.match(sqlCall[0].content, /## Available tables[\s\S]*## Rules/);
+  assert.ok(!sqlCall.some((m) => m.content === "question 0"), "oldest turn left out of the SQL call");
+  assert.match(sqlCall.at(-3).content, /^\(Result of your last query[^\n]*answer 18\n\nquestion 19$/);
+  assert.match(sqlCall.at(-1).content, /answer 19\n\nquestion 20, rewritten$/);
+  assert.ok(turn.meta.budget.historyDropped > 0);
+  assert.ok(turn.meta.budget.rewriteHistoryDropped > 0);
+  assert.ok(turn.meta.budget.historyDropped >= turn.meta.budget.rewriteHistoryDropped, "the rewrite sees at least as much history");
+});
+
+test("cleanRewrite: strips labels and quotes, rejects non-questions", () => {
+  assert.equal(cleanRewrite('Standalone question: "Monthly GMA T1 win rate for 2026"'), "Monthly GMA T1 win rate for 2026");
+  assert.equal(cleanRewrite("\n  Monthly win rate\nextra line"), "Monthly win rate");
+  assert.equal(cleanRewrite(""), null);
+  assert.equal(cleanRewrite("SELECT 1"), null);
+  assert.equal(cleanRewrite("x".repeat(700)), null);
 });

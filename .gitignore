@@ -19,3 +19,6 @@ CLAUDE.md
 
 # Test fixtures reference real pack content — kept local, not tracked
 test/embeddings.test.js
+
+# Slide decks — kept out of the repo
+*.pptx

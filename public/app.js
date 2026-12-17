@@ -222,7 +222,7 @@ function initChartView(m) {
   m.chartable = inf.chartable;
   if (!inf.chartable) { m.view = "table"; return; }
   m.chart = { type: inf.type, xIndex: inf.xIndex, yIndexes: inf.yIndexes.slice() };
-  const wanted = wantsChart(m.question);
+  const wanted = wantsChart([m.question, m.interpreted].filter(Boolean).join(" "));
   if (wanted) {
     m.view = "chart";
     if (wanted !== "auto") m.chart.type = wanted;
@@ -239,9 +239,10 @@ function msgHtml(m) {
     return `<div class="msg msg-agent"><div class="msg-error">⚠ ${esc(m.error)}</div></div>`;
   }
   if (m.kind === "text") {
-    return `<div class="msg msg-agent"><div class="plain">${renderMarkdown(m.text)}</div></div>`;
+    return `<div class="msg msg-agent">${interpretedHtml(m.interpreted)}<div class="plain">${renderMarkdown(m.text)}</div></div>`;
   }
   return `<div class="msg msg-agent">
+    ${interpretedHtml(m.interpreted)}
     ${m.summary ? `<p class="summary">${mdInline(m.summary)}</p>` : ""}
     ${thoughtsHtml(m.thinking)}
     ${statementCardHtml(m)}
@@ -250,6 +251,13 @@ function msgHtml(m) {
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+
+/** How a follow-up was read in light of the conversation (lib/rewrite.js), so
+ *  a misread is visible before anyone trusts the numbers. */
+function interpretedHtml(question) {
+  if (!question) return "";
+  return `<div class="interpreted" title="Your message, rewritten with the conversation so far. This is what the SQL was written for.">interpreted as <span>${esc(question)}</span></div>`;
+}
 
 /** What the answer was grounded on, plus anything the context budget had to
  *  cut — so a wrong answer can be traced to "the column wasn't in the prompt". */
@@ -266,6 +274,12 @@ function groundingHtml(meta) {
   }
   if (b.droppedTables?.length) {
     parts.push(`<span class="grounding-note" title="${esc(b.droppedTables.join("\n"))}">${plural(b.droppedTables.length, "table")} left out — context full</span>`);
+  }
+  if (b.historyDropped > 0) {
+    const tip = b.rewriteHistoryDropped > 0
+      ? "The oldest turns no longer fit and were not sent to the model. For a new topic, start a new conversation."
+      : "The oldest turns were not sent with the SQL request, to leave room for tables. They were still used to understand your message.";
+    parts.push(`<span class="grounding-note" title="${esc(tip)}">${plural(b.historyDropped, "earlier turn")} not sent</span>`);
   }
   const warn = (meta.contextFull || b.overBudget)
     ? `<div class="grounding-warn">⚠ The prompt filled the model's ${b.numCtx ? `${b.numCtx.toLocaleString()}-token ` : ""}context window, so some context may have been cut. Raise "Context window" in Settings if your machine has the memory.</div>`
@@ -452,6 +466,7 @@ function resultTableHtml(r) {
 }
 
 const PHASE_LABEL = {
+  understanding: "reading the conversation…",
   generating: "generating…",
   executing: "running query…",
   summarizing: "summarizing…"
@@ -490,9 +505,11 @@ function thoughtsHtml(reasoning, { bodyId = "" } = {}) {
 
 function streamingCardHtml(s) {
   const status = `<div class="thinking" id="stream-status"><span class="dot"></span>${esc(s.status)}</div>`;
+  const interpreted = interpretedHtml(s.interpreted);
 
   if (s.mode === "sql") {
     return `<div class="msg msg-agent">
+      ${interpreted}
       <p class="summary" id="stream-summary" ${s.summary ? "" : "hidden"}>${mdInline(s.summary)}</p>
       ${thoughtsHtml(s.think)}
       <div class="stmt">
@@ -506,6 +523,7 @@ function streamingCardHtml(s) {
   if (s.mode === "text") {
     // a plain-text answer IS the answer — show it normally, never hidden
     return `<div class="msg msg-agent">
+      ${interpreted}
       <div class="plain" id="stream-gen" ${s.gen ? "" : "hidden"}>${renderMarkdown(s.gen)}</div>
       ${status}
     </div>`;
@@ -514,13 +532,14 @@ function streamingCardHtml(s) {
   if (s.mode === "thinking") {
     // reasoning before SQL — collapsed by default so it doesn't flash prominently
     return `<div class="msg msg-agent">
+      ${interpreted}
       ${status}
       ${thoughtsHtml(s.gen, { bodyId: "stream-think" })}
     </div>`;
   }
 
   // draft — momentary, before we can tell SQL vs prose; show only the status
-  return `<div class="msg msg-agent">${status}</div>`;
+  return `<div class="msg msg-agent">${interpreted}${status}</div>`;
 }
 
 function liveTrailHtml(attempts) {
@@ -582,6 +601,10 @@ function handleStreamEvent(evt, s) {
     case "attempt":
       s.attempts.push(evt.attempt);
       s.mode = "sql";
+      renderChat();
+      return false;
+    case "interpreted":
+      s.interpreted = evt.question;
       renderChat();
       return false;
     case "result":

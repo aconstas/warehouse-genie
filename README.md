@@ -49,6 +49,7 @@ lib/http.js       timeouts and cancellation shared by the Ollama and Databricks 
 
 The agent turn, end to end:
 
+0. In a conversation, first rewrite the latest message as a question that stands on its own (see below).
 1. Retrieve the most relevant tables and example pairs from the context pack. Keyword overlap and embedding similarity are ranked separately and fused (reciprocal rank), so exact identifiers and business-language paraphrases both hit. If Ollama or the embedding model is unavailable, retrieval degrades to keyword-only rather than failing the turn.
 2. Build a system prompt — instructions → table schemas → join hints → retrieved examples → rules — **sized to the model's context window** (see below).
 3. Ask Ollama. If the model replies in prose (ambiguous question), that's surfaced as a clarification instead of SQL.
@@ -57,7 +58,15 @@ The agent turn, end to end:
 6. On a SQL error, the Databricks error is fed back to the model for a fix — up to **Repair attempts** times. Failures rewriting can't fix (timeouts, auth or HTTP errors) stop immediately instead. Every attempt is visible in the UI's statement trail.
 7. A second small LLM call summarizes the result in a sentence or two. It sees totals computed over all returned rows, and is told when the result was cut off so it doesn't state totals for data it never saw.
 
-Follow-up questions work: prior (question, successful SQL) turns are replayed as chat history, the follow-up is retrieved against the previous question as well, and the tables the previous answer queried are always kept in the prompt — so "now break that out by month" still sees the table it is extending.
+### Conversations
+
+Like any chat built on an LLM, the model keeps nothing between calls: every turn resends the conversation. What matters is what gets resent.
+
+- **Each message is rewritten to stand on its own first.** One short model call, with the conversation but no schema, turns "the one you already showed", "and for loyalists?" or a bare "T1" (answering a clarifying question) into a complete question such as "Monthly GMA T1 luxury win rate for 2026". Retrieval, SQL generation and the result summary all use that version, and the answer shows it as *interpreted as …*, so a misread is visible before anyone trusts the numbers. If the rewrite fails or returns something unusable, the turn goes on with the message as typed.
+- **Past answers are replayed with what the user saw.** Each earlier turn goes back to the model as its question, its SQL, and the one-line summary shown to the user, so a reference to an earlier result points at something the model has.
+- **The tables the previous answer queried are always kept in the prompt**, so "now break that out by month" still sees the table it is extending.
+- **Clarifications are remembered.** When the model asks a question instead of writing SQL, that exchange is kept, so the user's reply reaches the model together with the question it answers. An open clarification is never cut from the history.
+- **The oldest turns are left out first when a conversation outgrows its budget**, like Genie does. The system prompt (instructions, schema, rules) is built separately and is never part of what gets cut. The rewrite call has no schema, so it can take a much longer history than the SQL call; the answer's footer says when earlier turns weren't sent. For a new topic, start a new conversation. The server keeps the last 20 turns of each conversation, in memory only.
 
 ### Fitting the context window
 

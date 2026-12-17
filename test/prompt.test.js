@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 
 const {
   buildSystemPrompt, tablesInSql, fitHistory, relevantRelationships, fitTable,
-  estimateTokens, repairMessage
+  estimateTokens, repairMessage, historyEntry, pendingQuestions, replayMessages
 } = require("../lib/prompt");
 
 const LEXICAL = { retrievalMode: "lexical" };
@@ -103,7 +103,7 @@ test("tablesInSql: finds tables however they are written", () => {
 });
 
 test("fitHistory: keeps the newest turns that fit, oldest first", () => {
-  const long = "x".repeat(3000);
+  const long = "x".repeat(4000);
   const history = [
     { question: "q1", sql: long }, { question: "q2", sql: long },
     { question: "q3", sql: "SELECT 3" }, { question: "q4", sql: "SELECT 4" }
@@ -127,6 +127,102 @@ test("relationships: only hints between tables in the prompt are kept", () => {
     "fact.campaign_id joins to dim_campaigns.campaign_id",
     "Fiscal weeks start on Monday"
   ]);
+});
+
+/* ------------------------------------------------------ clarifications */
+
+test("historyEntry: remembers successful SQL and clarifying questions", () => {
+  assert.deepEqual(
+    historyEntry("q", { kind: "sql", attempts: [{ sql: "bad", status: "failed" }, { sql: "SELECT 1", status: "succeeded" }] }),
+    { question: "q", sql: "SELECT 1" }
+  );
+  assert.deepEqual(
+    historyEntry("q", { kind: "text", text: "Which tier?", attempts: [] }),
+    { question: "q", text: "Which tier?" }
+  );
+});
+
+test("historyEntry: forgets failed and blocked turns", () => {
+  assert.equal(historyEntry("q", { kind: "sql", attempts: [{ sql: "x", status: "failed" }], result: null }), null);
+  assert.equal(historyEntry("q", { kind: "text", text: "blocked", attempts: [{ sql: "DROP", status: "blocked" }] }), null);
+});
+
+test("pendingQuestions: collects user messages since the last SQL turn", () => {
+  assert.deepEqual(pendingQuestions([]), []);
+  assert.deepEqual(pendingQuestions([{ question: "a", sql: "SELECT 1" }]), []);
+  assert.deepEqual(
+    pendingQuestions([
+      { question: "old", sql: "SELECT 1" },
+      { question: "GMA winrate", text: "Which tier?" },
+      { question: "T1", text: "Which cut?" }
+    ]),
+    ["GMA winrate", "T1"]
+  );
+});
+
+test("fitHistory: never cuts into an open clarification chain", () => {
+  const chain = Array.from({ length: 6 }, (_, i) => ({ question: `q${i}`, text: "Which one?" }));
+  const { turns } = fitHistory([{ question: "old", sql: "SELECT 1" }, ...chain], 8192);
+  assert.deepEqual(turns.map((t) => t.question), ["old", "q0", "q1", "q2", "q3", "q4", "q5"]);
+
+  // Kept whole even past the history share of a small window
+  const long = chain.map((t) => ({ ...t, text: "x".repeat(600) }));
+  assert.deepEqual(fitHistory(long, 2048).turns.map((t) => t.question), ["q0", "q1", "q2", "q3", "q4", "q5"]);
+
+  // Once SQL answers the chain, it is ordinary history again: oldest left out
+  // first once the turns outgrow the share.
+  const closed = [...long, { question: "done", sql: "SELECT 2" }];
+  const fit = fitHistory(closed, 4096);
+  assert.equal(fit.turns.at(-1).question, "done");
+  assert.ok(fit.dropped > 0);
+  assert.equal(fit.turns.length + fit.dropped, closed.length);
+  assert.equal(fit.turns[0].question, closed[fit.dropped].question);
+});
+
+test("fitHistory: no fixed turn count — short turns all fit", () => {
+  const history = Array.from({ length: 10 }, (_, i) => ({ question: `q${i}`, sql: `SELECT ${i}`, summary: "ok" }));
+  assert.equal(fitHistory(history, 8192).turns.length, 10);
+});
+
+test("historyEntry: keeps the summary and the rewritten question", () => {
+  const turn = { kind: "sql", interpreted: "Monthly GMA T1 win rate", summary: "It rose.", attempts: [{ sql: "SELECT 1", status: "succeeded" }] };
+  assert.deepEqual(historyEntry("by month", turn), { question: "by month", standalone: "Monthly GMA T1 win rate", sql: "SELECT 1", summary: "It rose." });
+});
+
+test("replayMessages: a past result opens the next user message", () => {
+  const turns = [
+    { question: "a", standalone: "A?", sql: "SELECT 1", summary: "One." },
+    { question: "b", text: "Which one?" }
+  ];
+  assert.deepEqual(replayMessages(turns, "c").map((m) => [m.role, m.content]), [
+    ["user", "A?"],
+    ["assistant", "```sql\nSELECT 1\n```"],
+    ["user", "(Result of your last query, as shown to me) One.\n\nb"],
+    ["assistant", "Which one?"],
+    ["user", "c"]
+  ]);
+  assert.deepEqual(replayMessages([], "q"), [{ role: "user", content: "q" }]);
+});
+
+test("clarification: a reply is retrieved together with the question it answers", async () => {
+  // Fillers outrank the win-rate table on the bare reply, and maxTables leaves
+  // room for only a few, so "last touch channel" alone loses the table.
+  const filler = (i) => ({ full_name: `c.s.filler_${i}`, description: "channel touch report", synonyms: [], columns: [{ name: "id", type: "BIGINT" }] });
+  const target = { full_name: "c.s.gma_t1_win_rate", description: "GMA T1 win rate by audience cut", synonyms: [], columns: [{ name: "win_rate", type: "DOUBLE" }] };
+  const p = pack([...Array.from({ length: 6 }, (_, i) => filler(i)), target]);
+  const cfg = { ...LEXICAL, maxTables: 3 };
+  const history = [
+    { question: "can you show me the GMA winrate over 2026?", text: "Which site tier: T1 or T3?" },
+    { question: "GMA T1", text: "Which audience cut?" }
+  ];
+
+  const alone = await buildSystemPrompt({ cfg, pack: p, question: "last touch channel" });
+  assert.ok(!alone.tablesUsed.includes("c.s.gma_t1_win_rate"), "sanity: the bare reply doesn't retrieve it");
+
+  const built = await buildSystemPrompt({ cfg, pack: p, question: "last touch channel", history });
+  assert.ok(built.tablesUsed.includes("c.s.gma_t1_win_rate"));
+  assert.deepEqual(built.history, history);
+  assert.match(built.prompt, /Never ask again for something the user already told you/);
 });
 
 test("repairMessage: clips very long errors", () => {
